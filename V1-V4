@@ -1,6 +1,34 @@
+# -*- coding: utf-8 -*-
+"""
+================================================================
+文件说明（接力研究整理）
+================================================================
+本文件来自 GitHub 共享仓库 kw-181215/ETF-rotation 的 V1-V4 文件，
+内容为 ETF 中证800 ↔ 红利 连续仓位轮动策略的 V1-V4 优化代码。
+
+【重要】本文件是 Notebook 补丁，不是独立可运行脚本：
+  - 依赖前置"四策略回测 Notebook"提供的变量：
+        data, bt, results, performance, rebalance,
+        INITIAL_CASH, TRADING_DAYS, COST_RATE
+  - 缺少这些变量会在第 82-89 行附近抛出 NameError。
+  - 正确用法：先运行前置 Notebook 的基础回测部分，再把本文件
+    的全部代码追加执行，即可得到 V0-V4 对比结果。
+
+【运行依赖】pandas, numpy, matplotlib, IPython（本地环境需安装）。
+
+【策略】V0 纯动量基准 / V1 连续仓位 / V2 绝对趋势 /
+        V3 快速反转 / V4 市场风险 / V5 多因子融合（本次接力新增），
+        详见配套方案文档《ETF轮动V0-V4策略构建方案.md》。
+
+【V5 新增】八信号打分融合 + 宏观数据（macro_data.csv）：
+        S1 相对动量 / S2 绝对趋势 / S3 急跌反转 / S4 市场风险 /
+        S5 红利拥挤度 / S6 期限利差 / S7 回购成交量 / S8 利率(可选)。
+        宏观数据由工作区 macro_data.csv 提供，读取后 reindex 到 features。
+================================================================
+"""
 
 # ============================================================
-# ETF轮动策略优化：V1 - V4
+# ETF轮动策略优化：V1 - V5
 # 直接追加至之前四策略回测Notebook
 #
 # V0：原始纯动量
@@ -8,7 +36,10 @@
 # V2：绝对趋势增强
 # V3：快速反转增强
 # V4：市场风险增强
+# V5：多因子融合（八信号打分，含期限利差/成交量宏观信号）
 # ============================================================
+
+import os
 
 import pandas as pd
 import numpy as np
@@ -62,6 +93,49 @@ MIN_WEIGHT_CHANGE = 0.10
 USE_MARKET_BREADTH = False
 
 BREADTH_THRESHOLD = 0.35
+
+
+# ------------------------------------------------------------
+# V5：多因子融合参数（本次接力新增）
+# ------------------------------------------------------------
+
+# 宏观数据文件（期限利差 S6 / 回购成交量 S7）
+V5_MACRO_PATH = 'macro_data.csv'
+
+# 是否启用宏观信号 S6/S7（数据已到位，默认开）
+V5_USE_MACRO = True
+
+# 期限利差/成交量滚动分位回看窗口（features 交易日口径）
+V5_MACRO_WINDOW = 500
+
+# 红利拥挤度分位回看窗口
+V5_CROWD_WINDOW = 250
+
+# 拥挤度/利差/成交量共用的低/高分位阈值
+V5_Q_LOW = 0.2
+V5_Q_HIGH = 0.8
+
+# 仓位映射灵敏度：w = clip(0.5 + V5_SLOPE * score, 0, 1)
+V5_SLOPE = 0.5
+
+# 红利20日收益窗口（拥挤度）
+V5_CROWD_RET_WINDOW = 20
+
+# 是否启用 S8 利率方向（默认关；备用，需另注入 SHIBOR 序列）
+V5_USE_RATE = False
+V5_RATE_WINDOW = 20
+
+# 八信号权重（默认等权；可调 S1/S5/S6/S7 更高）
+V5_WEIGHTS = {
+    'S1': 1.0,
+    'S2': 1.0,
+    'S3': 1.0,
+    'S4': 1.0,
+    'S5': 1.0,
+    'S6': 1.0,
+    'S7': 1.0,
+    'S8': 1.0,
+}
 
 
 # ============================================================
@@ -247,6 +321,82 @@ features = features.replace(
     [np.inf, -np.inf],
     np.nan
 )
+
+
+# ------------------------------------------------------------
+# 3.7 V5 新增因子：红利拥挤度 + 宏观（期限利差/回购成交量）
+# ------------------------------------------------------------
+
+# S5 红利拥挤度：红利20日收益在近 V5_CROWD_WINDOW 日的分位
+# 分位低=不拥挤（偏红利+），分位高=拥挤（偏红利-）
+dividend_ret20 = P_D.pct_change(V5_CROWD_RET_WINDOW)
+features['dividend_crowd_pct'] = (
+    dividend_ret20
+    .rolling(V5_CROWD_WINDOW)
+    .rank(pct=True)
+)
+
+# S6/S7 宏观信号：期限利差(10Y-1Y)分位、回购成交量分位
+if V5_USE_MACRO:
+
+    _macro_path = V5_MACRO_PATH
+
+    if not os.path.isabs(_macro_path):
+        _macro_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            _macro_path
+        )
+
+    if not os.path.exists(_macro_path):
+        raise FileNotFoundError(
+            'V5 宏观数据文件未找到: {}'.format(_macro_path)
+        )
+
+    macro = pd.read_csv(_macro_path)
+    macro['date'] = pd.to_datetime(macro['date'])
+
+    # repo_volume 带千分位引号（如 "13,866.6364"），需清洗
+    macro['repo_volume'] = (
+        macro['repo_volume']
+        .astype(str)
+        .str.replace(',', '', regex=False)
+        .str.replace('"', '', regex=False)
+        .astype(float)
+    )
+
+    # 收益率缺失（2021-02-06）前向填充
+    macro[['yield_10y', 'yield_1y']] = (
+        macro[['yield_10y', 'yield_1y']].ffill()
+    )
+
+    macro = macro.set_index('date').sort_index()
+
+    # 期限利差 = 10Y - 1Y
+    macro['term_spread'] = (
+        macro['yield_10y'] - macro['yield_1y']
+    )
+
+    # 按 features 的交易日历对齐（宏观日 -> 交易日，前向填充）
+    macro_aligned = macro.reindex(
+        features.index, method='ffill'
+    )
+
+    # 滚动分位：相对自身历史，避免绝对阈值失效
+    features['term_spread_pct'] = (
+        macro_aligned['term_spread']
+        .rolling(V5_MACRO_WINDOW)
+        .rank(pct=True)
+    )
+
+    features['repo_vol_pct'] = (
+        macro_aligned['repo_volume']
+        .rolling(V5_MACRO_WINDOW)
+        .rank(pct=True)
+    )
+
+else:
+    features['term_spread_pct'] = np.nan
+    features['repo_vol_pct'] = np.nan
 
 
 # ============================================================
@@ -447,6 +597,77 @@ features['v4_weight'] = (
 
 
 # ============================================================
+# 7.5 V5：多因子融合（八信号打分）—— 本次接力新增
+# ============================================================
+
+# 每个信号对"红利相对800是否占优"投一票，取值 +1 / 0 / -1。
+# 无效信号（数据预热期）记 0 且不计入分母，避免稀释打分。
+
+s_scores = {}
+
+# S1 相对动量：momentum_score > 0 偏红利
+s_scores['S1'] = np.sign(features['momentum_score'])
+
+# S2 绝对趋势：800 在60日线下（market_ma60<0）偏红利
+s_scores['S2'] = -np.sign(features['market_ma60'])
+
+# S3 急跌反转：非反弹状态偏红利；反弹确认（=1）偏800
+#   反弹信号=1 → -1；=0 → +1
+s_scores['S3'] = 1 - 2 * features['rebound_signal']
+
+# S4 市场风险：高风险（=1）偏红利；非高风险（=0）偏800
+s_scores['S4'] = 2 * features['high_risk'] - 1
+
+# S5 红利拥挤度：分位 < LOW 偏红利(+1)；> HIGH 偏800(-1)；中间中性0
+s5 = pd.Series(0.0, index=features.index)
+s5[features['dividend_crowd_pct'] < V5_Q_LOW] = 1.0
+s5[features['dividend_crowd_pct'] > V5_Q_HIGH] = -1.0
+s5[features['dividend_crowd_pct'].isna()] = np.nan
+s_scores['S5'] = s5
+
+# S6 期限利差：滚动分位 < LOW（利差收窄→宽货币预期）偏红利
+s6 = pd.Series(0.0, index=features.index)
+s6[features['term_spread_pct'] < V5_Q_LOW] = 1.0
+s6[features['term_spread_pct'] > V5_Q_HIGH] = -1.0
+s6[features['term_spread_pct'].isna()] = np.nan
+s_scores['S6'] = s6
+
+# S7 回购成交量：滚动分位 > HIGH（放量=资产荒）偏红利
+s7 = pd.Series(0.0, index=features.index)
+s7[features['repo_vol_pct'] > V5_Q_HIGH] = 1.0
+s7[features['repo_vol_pct'] < V5_Q_LOW] = -1.0
+s7[features['repo_vol_pct'].isna()] = np.nan
+s_scores['S7'] = s7
+
+# S8 利率方向（可选备用）：默认关闭，关闭时不计入打分
+if V5_USE_RATE and 'shibor_7d' in features.columns:
+    shibor_change = (
+        features['shibor_7d']
+        - features['shibor_7d'].shift(V5_RATE_WINDOW)
+    )
+    s_scores['S8'] = -np.sign(shibor_change)  # 利率下行偏红利
+else:
+    s_scores['S8'] = pd.Series(np.nan, index=features.index)
+
+# --- 加权净打分：Σ(si*wi) / Σ(有效信号权重) ---
+score_num = pd.Series(0.0, index=features.index)
+score_den = pd.Series(0.0, index=features.index)
+
+for sig, sc in s_scores.items():
+    w = V5_WEIGHTS.get(sig, 1.0)
+    valid = sc.notna()
+    score_num = score_num.add(sc.fillna(0) * w, fill_value=0)
+    score_den = score_den.add(valid.astype(float) * w, fill_value=0)
+
+features['v5_score'] = (score_num / score_den.replace(0, np.nan))
+
+# 仓位映射：w = clip(0.5 + SLOPE * score, 0, 1)
+features['v5_weight'] = (
+    0.5 + V5_SLOPE * features['v5_score']
+).clip(0, 1)
+
+
+# ============================================================
 # 8. 所有信号滞后一个交易日
 # ============================================================
 
@@ -455,7 +676,8 @@ version_names = [
     'V1',
     'V2',
     'V3',
-    'V4'
+    'V4',
+    'V5'
 ]
 
 weight_columns = {
@@ -463,7 +685,8 @@ weight_columns = {
     'V1': 'v1_weight',
     'V2': 'v2_weight',
     'V3': 'v3_weight',
-    'V4': 'v4_weight'
+    'V4': 'v4_weight',
+    'V5': 'v5_weight'
 }
 
 opt_targets = pd.DataFrame(
@@ -779,7 +1002,7 @@ def run_weight_backtest(
 
 
 # ============================================================
-# 10. 运行V0-V4
+# 10. 运行V0-V5
 # ============================================================
 
 opt_results = {}
@@ -788,10 +1011,10 @@ opt_results = {}
 # 不改变任何原始设定
 opt_results['V0'] = results['Momentum'].copy()
 
-# V1-V4统一使用连续仓位回测引擎
+# V1-V5统一使用连续仓位回测引擎
 # 每日检查，仓位差超过10个百分点再调仓
 
-for name in ['V1', 'V2', 'V3', 'V4']:
+for name in ['V1', 'V2', 'V3', 'V4', 'V5']:
 
     opt_results[name] = run_weight_backtest(
 
@@ -863,7 +1086,9 @@ all_results = {
 
     'V3': opt_results['V3'],
 
-    'V4': opt_results['V4']
+    'V4': opt_results['V4'],
+
+    'V5': opt_results['V5']
 
 }
 
@@ -1004,7 +1229,7 @@ display(
 # ============================================================
 
 improvements = pd.DataFrame(
-    index=['V1', 'V2', 'V3', 'V4']
+    index=['V1', 'V2', 'V3', 'V4', 'V5']
 )
 
 # 年化收益增加多少个百分点
@@ -1082,7 +1307,7 @@ for name in all_nav.columns:
 
 plt.axhline(1, alpha=0.4, linestyle=':')
 
-plt.title('V0-V4 Strategy NAV Comparison')
+plt.title('V0-V5 Strategy NAV Comparison')
 
 plt.ylabel('Net Asset Value')
 
@@ -1888,5 +2113,5 @@ for name in version_names:
     )
 
 print('\n' + '=' * 70)
-print('V0-V4全部回测完成')
+print('V0-V5全部回测完成')
 print('=' * 70)
