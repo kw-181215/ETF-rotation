@@ -1,0 +1,1892 @@
+
+# ============================================================
+# ETF轮动策略优化：V1 - V4
+# 直接追加至之前四策略回测Notebook
+#
+# V0：原始纯动量
+# V1：连续仓位
+# V2：绝对趋势增强
+# V3：快速反转增强
+# V4：市场风险增强
+# ============================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+from IPython.display import display
+
+
+# ============================================================
+# 1. 参数设置
+# ============================================================
+
+# V1：连续仓位映射灵敏度
+V1_SLOPE = 1.5
+
+# V2：绝对趋势调整幅度
+V2_MA_WINDOW = 60
+V2_ADJUST = 0.25
+
+# V3：快速反转参数
+V3_DD_WINDOW = 120
+V3_DD_THRESHOLD = -0.10
+V3_RECENT_WINDOW = 20
+V3_FAST_MA = 20
+V3_REL_MOM_WINDOW = 10
+
+# 反弹确认后，红利仓位最高25%
+V3_DIVIDEND_CAP = 0.25
+
+# V4：市场风险参数
+V4_VOL_SHORT = 20
+V4_VOL_LONG = 120
+V4_VOL_RATIO_THRESHOLD = 1.25
+V4_DD_THRESHOLD = -0.10
+V4_DOWNSIDE_RATIO_THRESHOLD = 1.25
+
+# 高风险状态下，红利仓位至少75%
+V4_DIVIDEND_FLOOR = 0.75
+
+# 至少多少比例的风险指标触发
+V4_RISK_THRESHOLD = 2 / 3
+
+# 最小调仓幅度
+# 目标红利仓位与实际红利仓位
+# 相差至少10个百分点才调仓
+MIN_WEIGHT_CHANGE = 0.10
+
+# 是否加入真实市场宽度
+# False：只使用已有ETF行情
+# True：需要提前准备market_breadth序列
+USE_MARKET_BREADTH = False
+
+BREADTH_THRESHOLD = 0.35
+
+
+# ============================================================
+# 2. 检查已有Notebook变量
+# ============================================================
+
+required_vars = [
+    'data',
+    'bt',
+    'results',
+    'performance',
+    'rebalance',
+    'INITIAL_CASH',
+    'TRADING_DAYS',
+    'COST_RATE'
+]
+
+for var in required_vars:
+
+    if var not in globals():
+
+        raise NameError(
+            '缺少变量 {}，请先运行之前的四策略回测Cell'
+            .format(var)
+        )
+
+
+# ============================================================
+# 3. 构建因子数据
+# ============================================================
+
+features = data.copy()
+
+P_M = features['market_close']
+
+P_D = features['dividend_close']
+
+R_M = P_M.pct_change()
+
+R_D = P_D.pct_change()
+
+
+# ------------------------------------------------------------
+# 3.1 原始相对动量
+# ------------------------------------------------------------
+
+# 支持红利的均线投票比例
+features['momentum_bull'] = features['bull_ratio']
+
+# 支持800的均线投票比例
+features['momentum_bear'] = features['bear_ratio']
+
+# 连续动量得分，取值[-1, 1]
+features['momentum_score'] = (
+    features['momentum_bull']
+    - features['momentum_bear']
+)
+
+# 原始V0目标仓位
+features['v0_weight'] = features['target_close']
+
+
+# ------------------------------------------------------------
+# 3.2 中证800绝对趋势
+# ------------------------------------------------------------
+
+features['market_mom5'] = P_M.pct_change(5)
+
+features['market_mom10'] = P_M.pct_change(10)
+
+features['market_mom20'] = P_M.pct_change(20)
+
+features['market_mom60'] = P_M.pct_change(60)
+
+features['market_ma20'] = (
+    P_M / P_M.rolling(20).mean() - 1
+)
+
+features['market_ma60'] = (
+    P_M / P_M.rolling(V2_MA_WINDOW).mean() - 1
+)
+
+# 使用对数收益计算趋势加速度
+features['market_acceleration'] = (
+    np.log(P_M / P_M.shift(20))
+    - np.log(P_M / P_M.shift(60)) / 3
+)
+
+
+# ------------------------------------------------------------
+# 3.3 相对收益及快速反转因子
+# ------------------------------------------------------------
+
+features['relative_mom5'] = (
+    P_D.pct_change(5)
+    - P_M.pct_change(5)
+)
+
+features['relative_mom10'] = (
+    P_D.pct_change(10)
+    - P_M.pct_change(10)
+)
+
+features['relative_mom20'] = (
+    P_D.pct_change(20)
+    - P_M.pct_change(20)
+)
+
+features['relative_mom60'] = (
+    P_D.pct_change(60)
+    - P_M.pct_change(60)
+)
+
+
+# ------------------------------------------------------------
+# 3.4 市场波动率因子
+# ------------------------------------------------------------
+
+features['market_vol20'] = (
+    R_M.rolling(V4_VOL_SHORT).std()
+    * np.sqrt(TRADING_DAYS)
+)
+
+features['market_vol120'] = (
+    R_M.rolling(V4_VOL_LONG).std()
+    * np.sqrt(TRADING_DAYS)
+)
+
+features['vol_ratio'] = (
+    features['market_vol20']
+    / features['market_vol120']
+)
+
+
+# ------------------------------------------------------------
+# 3.5 市场回撤因子
+# ------------------------------------------------------------
+
+features['market_drawdown'] = (
+    P_M / P_M.rolling(V3_DD_WINDOW).max() - 1
+)
+
+# 此前20日内曾经出现的最大跌幅
+# shift(1)确保不把当日回撤作为此前回撤
+features['recent_worst_drawdown'] = (
+    features['market_drawdown']
+    .shift(1)
+    .rolling(V3_RECENT_WINDOW)
+    .min()
+)
+
+
+# ------------------------------------------------------------
+# 3.6 下行波动率
+# ------------------------------------------------------------
+
+negative_return = R_M.clip(upper=0)
+
+features['downside_vol20'] = (
+    np.sqrt(
+        negative_return.pow(2)
+        .rolling(V4_VOL_SHORT)
+        .mean()
+    )
+    * np.sqrt(TRADING_DAYS)
+)
+
+features['downside_vol120'] = (
+    np.sqrt(
+        negative_return.pow(2)
+        .rolling(V4_VOL_LONG)
+        .mean()
+    )
+    * np.sqrt(TRADING_DAYS)
+)
+
+features['downside_ratio'] = (
+    features['downside_vol20']
+    / features['downside_vol120']
+)
+
+features = features.replace(
+    [np.inf, -np.inf],
+    np.nan
+)
+
+
+# ============================================================
+# 4. V1：连续仓位策略
+# ============================================================
+
+# 净动量得分：
+# M = 看多红利比例 - 看空红利比例
+#
+# M = -1：极度看多800
+# M =  0：中性
+# M = +1：极度看多红利
+
+features['v1_weight'] = (
+    0.5
+    + V1_SLOPE / 2
+    * features['momentum_score']
+).clip(0, 1)
+
+
+# ============================================================
+# 5. V2：动量 + 绝对趋势
+# ============================================================
+
+# 中证800价格高于60日均线：
+# 红利仓位减少25个百分点
+#
+# 中证800价格低于60日均线：
+# 红利仓位增加25个百分点
+
+features['absolute_trend'] = np.sign(
+    features['market_ma60']
+)
+
+features['v2_weight'] = (
+    features['v0_weight']
+    - V2_ADJUST * features['absolute_trend']
+).clip(0, 1)
+
+
+# ============================================================
+# 6. V3：动量 + 快速反转
+# ============================================================
+
+# 条件1：
+# 此前20日内曾出现超过10%的市场回撤
+
+condition_drawdown = (
+    features['recent_worst_drawdown']
+    <= V3_DD_THRESHOLD
+)
+
+# 条件2：
+# 中证800当前处于20日均线上方
+
+fast_ma_deviation = (
+    P_M / P_M.rolling(V3_FAST_MA).mean() - 1
+)
+
+condition_rebound = (
+    fast_ma_deviation > 0
+)
+
+# 条件3：
+# 最近10日800跑赢红利
+
+fast_relative_mom = (
+    P_M.pct_change(V3_REL_MOM_WINDOW)
+    - P_D.pct_change(V3_REL_MOM_WINDOW)
+)
+
+condition_outperform = (
+    fast_relative_mom > 0
+)
+
+# 三个条件同时成立
+features['rebound_signal'] = (
+    condition_drawdown
+    & condition_rebound
+    & condition_outperform
+).astype(int)
+
+# 默认使用原始V0仓位
+features['v3_weight'] = (
+    features['v0_weight'].copy()
+)
+
+# 反弹信号成立期间
+# 将红利仓位限制在25%以内
+
+rebound_mask = (
+    features['rebound_signal'] == 1
+)
+
+features.loc[
+    rebound_mask,
+    'v3_weight'
+] = features.loc[
+    rebound_mask,
+    'v0_weight'
+].clip(upper=V3_DIVIDEND_CAP)
+
+
+# ============================================================
+# 7. V4：动量 + 市场风险因子
+# ============================================================
+
+risk_votes = pd.DataFrame(
+    index=features.index
+)
+
+# 风险指标1：波动率异常升高
+risk_votes['vol_risk'] = (
+    features['vol_ratio']
+    >= V4_VOL_RATIO_THRESHOLD
+).astype(float).where(
+    features['vol_ratio'].notna()
+)
+
+# 风险指标2：市场出现明显回撤
+risk_votes['drawdown_risk'] = (
+    features['market_drawdown']
+    <= V4_DD_THRESHOLD
+).astype(float).where(
+    features['market_drawdown'].notna()
+)
+
+# 风险指标3：下行波动率异常升高
+risk_votes['downside_risk'] = (
+    features['downside_ratio']
+    >= V4_DOWNSIDE_RATIO_THRESHOLD
+).astype(float).where(
+    features['downside_ratio'].notna()
+)
+
+# 可选：真实市场宽度
+if USE_MARKET_BREADTH:
+
+    if 'market_breadth' not in globals():
+
+        raise NameError(
+            '请先准备真实market_breadth时间序列'
+        )
+
+    breadth = market_breadth.copy()
+
+    breadth.index = pd.to_datetime(
+        breadth.index
+    )
+
+    features['market_breadth'] = (
+        breadth.reindex(features.index)
+    )
+
+    risk_votes['breadth_risk'] = (
+        features['market_breadth']
+        <= BREADTH_THRESHOLD
+    ).astype(float).where(
+        features['market_breadth'].notna()
+    )
+
+# 所有风险指标必须有效
+risk_valid = risk_votes.notna().all(axis=1)
+
+# 风险得分，取值[0, 1]
+features['risk_score'] = (
+    risk_votes.mean(axis=1)
+).where(risk_valid)
+
+# 风险状态
+features['high_risk'] = (
+    features['risk_score']
+    >= V4_RISK_THRESHOLD
+).astype(float).where(risk_valid)
+
+# 默认使用原始动量仓位
+features['v4_weight'] = (
+    features['v0_weight'].copy()
+)
+
+# 高风险状态下红利仓位至少75%
+risk_mask = (
+    features['high_risk'] == 1
+)
+
+features.loc[
+    risk_mask,
+    'v4_weight'
+] = features.loc[
+    risk_mask,
+    'v0_weight'
+].clip(lower=V4_DIVIDEND_FLOOR)
+
+# 风险因子无效时不生成V4信号
+features['v4_weight'] = (
+    features['v4_weight'].where(risk_valid)
+)
+
+
+# ============================================================
+# 8. 所有信号滞后一个交易日
+# ============================================================
+
+version_names = [
+    'V0',
+    'V1',
+    'V2',
+    'V3',
+    'V4'
+]
+
+weight_columns = {
+    'V0': 'v0_weight',
+    'V1': 'v1_weight',
+    'V2': 'v2_weight',
+    'V3': 'v3_weight',
+    'V4': 'v4_weight'
+}
+
+opt_targets = pd.DataFrame(
+    index=bt.index
+)
+
+for name, col in weight_columns.items():
+
+    # T日收盘计算信号
+    # T+1日开盘执行
+
+    opt_targets[name] = (
+        features[col]
+        .shift(1)
+        .reindex(bt.index)
+    )
+
+# 检查各策略信号是否全部有效
+if opt_targets.isna().any().any():
+
+    print('各策略缺失信号数量：')
+
+    print(
+        opt_targets.isna().sum()
+    )
+
+    raise ValueError(
+        '优化策略存在无效信号，请检查数据预热或市场宽度'
+    )
+
+# 检查仓位约束
+assert (
+    (opt_targets >= 0)
+    & (opt_targets <= 1)
+).all().all()
+
+print('=' * 70)
+print('优化策略信号构建完成')
+print('=' * 70)
+
+print('回测开始:', bt.index[0].date())
+
+print('回测结束:', bt.index[-1].date())
+
+print('交易日数量:', len(bt))
+
+print('市场宽度是否启用:', USE_MARKET_BREADTH)
+
+print('\n各策略目标仓位统计：')
+
+display(
+    opt_targets.describe().round(4)
+)
+
+
+# ============================================================
+# 9. 连续仓位回测引擎
+# ============================================================
+
+def run_weight_backtest(
+    target_series,
+    min_weight_change=0.10,
+    rebalance_frequency='daily'
+):
+
+    """
+    target_series:
+        每日开盘时目标红利仓位
+
+    min_weight_change:
+        目标仓位与开盘实际仓位的最小差值
+
+    rebalance_frequency:
+        daily  = 每日检查
+        weekly = 每周首个交易日检查
+        monthly = 每月首个交易日检查
+    """
+
+    if not target_series.index.equals(bt.index):
+
+        raise ValueError('目标仓位日期未与行情对齐')
+
+    shares = np.zeros(2, dtype=float)
+
+    cash = float(INITIAL_CASH)
+
+    previous_nav = float(INITIAL_CASH)
+
+    previous_target = None
+
+    trade_count = 0
+
+    switch_count = 0
+
+    records = []
+
+    week_id = pd.Series(
+        bt.index.to_period('W'),
+        index=bt.index
+    )
+
+    month_id = pd.Series(
+        bt.index.to_period('M'),
+        index=bt.index
+    )
+
+    week_start = week_id.ne(
+        week_id.shift(1)
+    )
+
+    month_start = month_id.ne(
+        month_id.shift(1)
+    )
+
+    for i, date in enumerate(bt.index):
+
+        row = bt.loc[date]
+
+        open_prices = np.array([
+            row['market_open'],
+            row['dividend_open']
+        ])
+
+        close_prices = np.array([
+            row['market_close'],
+            row['dividend_close']
+        ])
+
+        # -------------------------------
+        # A. 开盘前旧资产市值
+        # -------------------------------
+
+        open_values = shares * open_prices
+
+        open_nav = open_values.sum() + cash
+
+        if open_nav <= 0:
+
+            raise ValueError('开盘净资产异常')
+
+        actual_dividend_weight = (
+            open_values[1] / open_nav
+        )
+
+        target = float(
+            target_series.loc[date]
+        )
+
+        weights = np.array([
+            1 - target,
+            target
+        ])
+
+        # -------------------------------
+        # B. 是否允许调仓
+        # -------------------------------
+
+        if rebalance_frequency == 'daily':
+
+            allowed = True
+
+        elif rebalance_frequency == 'weekly':
+
+            allowed = bool(
+                week_start.loc[date]
+            )
+
+        elif rebalance_frequency == 'monthly':
+
+            allowed = bool(
+                month_start.loc[date]
+            )
+
+        else:
+
+            raise ValueError('未知调仓频率')
+
+        # -------------------------------
+        # C. 最小调仓幅度控制
+        # -------------------------------
+
+        weight_gap = abs(
+            target - actual_dividend_weight
+        )
+
+        if i == 0:
+
+            need_trade = True
+
+        else:
+
+            need_trade = (
+                allowed
+                and weight_gap >= min_weight_change
+                and weight_gap > 1e-10
+            )
+
+        fee = 0.0
+
+        traded_amount = 0.0
+
+        # -------------------------------
+        # D. 开盘交易
+        # -------------------------------
+
+        if need_trade:
+
+            (
+                new_values,
+                cash,
+                fee,
+                traded_amount
+            ) = rebalance(
+                open_values,
+                cash,
+                weights
+            )
+
+            shares = (
+                new_values / open_prices
+            )
+
+            if traded_amount > 1e-8:
+
+                trade_count += 1
+
+            # 仅统计实际调仓时
+            # 两只ETF的主导仓位是否发生变化
+            #
+            # 不等同于全仓切换次数
+            if i > 0:
+
+                old_dominant = (
+                    actual_dividend_weight > 0.5
+                )
+
+                new_dominant = (
+                    target > 0.5
+                )
+
+                if old_dominant != new_dominant:
+
+                    switch_count += 1
+
+        # -------------------------------
+        # E. 收盘组合估值
+        # -------------------------------
+
+        close_values = (
+            shares * close_prices
+        )
+
+        total_nav = (
+            close_values.sum() + cash
+        )
+
+        daily_return = (
+            total_nav / previous_nav - 1
+        )
+
+        records.append({
+
+            'date': date,
+
+            'NAV':
+                total_nav / INITIAL_CASH,
+
+            'return':
+                daily_return,
+
+            'portfolio_value':
+                total_nav,
+
+            'market_weight':
+                close_values[0] / total_nav,
+
+            'dividend_weight':
+                close_values[1] / total_nav,
+
+            'dividend_target':
+                target,
+
+            'cash':
+                cash,
+
+            'fee':
+                fee,
+
+            'turnover':
+                traded_amount / open_nav,
+
+            'traded_amount':
+                traded_amount,
+
+            'trade_count':
+                trade_count,
+
+            'switch_count':
+                switch_count,
+
+            'need_trade':
+                int(need_trade)
+
+        })
+
+        previous_nav = total_nav
+
+        previous_target = target
+
+    return pd.DataFrame(
+        records
+    ).set_index('date')
+
+
+# ============================================================
+# 10. 运行V0-V4
+# ============================================================
+
+opt_results = {}
+
+# V0直接复用之前的原始策略结果
+# 不改变任何原始设定
+opt_results['V0'] = results['Momentum'].copy()
+
+# V1-V4统一使用连续仓位回测引擎
+# 每日检查，仓位差超过10个百分点再调仓
+
+for name in ['V1', 'V2', 'V3', 'V4']:
+
+    opt_results[name] = run_weight_backtest(
+
+        target_series=opt_targets[name],
+
+        min_weight_change=MIN_WEIGHT_CHANGE,
+
+        rebalance_frequency='daily'
+
+    )
+
+    print(
+        '{} 回测完成'.format(name)
+    )
+
+
+# ============================================================
+# 11. 增加同平均红利仓位的静态基准
+# ============================================================
+
+# 注意：
+# 该权重使用全样本平均仓位
+# 仅作为事后归因基准
+
+matched_weight = (
+    opt_results['V0']['dividend_weight'].mean()
+)
+
+matched_target = pd.Series(
+    matched_weight,
+    index=bt.index
+)
+
+opt_results['MatchedWeight'] = run_weight_backtest(
+
+    target_series=matched_target,
+
+    min_weight_change=0.0,
+
+    rebalance_frequency='monthly'
+
+)
+
+print(
+    '同仓位基准红利目标仓位：{:.2%}'
+    .format(matched_weight)
+)
+
+
+# ============================================================
+# 12. 汇总全部策略
+# ============================================================
+
+all_results = {
+
+    'CSI800': results['CSI800'],
+
+    'Dividend': results['Dividend'],
+
+    'EqualWeight': results['EqualWeight'],
+
+    'MatchedWeight': opt_results['MatchedWeight'],
+
+    'V0': opt_results['V0'],
+
+    'V1': opt_results['V1'],
+
+    'V2': opt_results['V2'],
+
+    'V3': opt_results['V3'],
+
+    'V4': opt_results['V4']
+
+}
+
+all_nav = pd.DataFrame({
+
+    name: result['NAV']
+
+    for name, result in all_results.items()
+
+})
+
+all_returns = pd.DataFrame({
+
+    name: result['return']
+
+    for name, result in all_results.items()
+
+})
+
+
+# ============================================================
+# 13. 完整绩效评价
+# ============================================================
+
+opt_summary = pd.DataFrame({
+
+    name: performance(
+
+        result,
+
+        all_returns['CSI800']
+
+    )
+
+    for name, result in all_results.items()
+
+}).T
+
+# 相对于纯红利的累计超额
+opt_summary['Excess_vs_Dividend'] = (
+
+    all_nav.iloc[-1]
+    / all_nav['Dividend'].iloc[-1]
+    - 1
+
+)
+
+# 相对于纯红利的年化超额
+opt_summary['Annual_Excess_vs_Dividend'] = (
+
+    (1 + opt_summary['Excess_vs_Dividend'])
+
+    ** (TRADING_DAYS / len(bt))
+
+    - 1
+
+)
+
+# 相对于V0的累计超额
+opt_summary['Excess_vs_V0'] = (
+
+    all_nav.iloc[-1]
+    / all_nav['V0'].iloc[-1]
+    - 1
+
+)
+
+# 相对于同仓位静态基准的累计超额
+opt_summary['Excess_vs_Matched'] = (
+
+    all_nav.iloc[-1]
+    / all_nav['MatchedWeight'].iloc[-1]
+    - 1
+
+)
+
+print('\n' + '=' * 70)
+print('全部策略绩效对比')
+print('=' * 70)
+
+main_cols = [
+
+    'Total_Return',
+
+    'Annual_Return',
+
+    'Total_Excess',
+
+    'Annual_Excess',
+
+    'Excess_vs_Dividend',
+
+    'Annual_Excess_vs_Dividend',
+
+    'Excess_vs_V0',
+
+    'Max_Drawdown',
+
+    'Annual_Vol',
+
+    'Sharpe',
+
+    'Sortino',
+
+    'Calmar',
+
+    'Information_Ratio',
+
+    'Beta'
+
+]
+
+display(
+    opt_summary[main_cols].round(4)
+)
+
+print('\n========== 交易及仓位统计 ==========')
+
+trade_cols = [
+
+    'Dividend_Weight',
+
+    'Trade_Days',
+
+    'Total_Fee',
+
+    'Annual_Turnover'
+
+]
+
+display(
+    opt_summary[trade_cols].round(4)
+)
+
+
+# ============================================================
+# 14. 优化前后增量贡献
+# ============================================================
+
+improvements = pd.DataFrame(
+    index=['V1', 'V2', 'V3', 'V4']
+)
+
+# 年化收益增加多少个百分点
+improvements['Annual_Return_Change'] = (
+
+    opt_summary['Annual_Return']
+
+    - opt_summary.loc['V0', 'Annual_Return']
+
+) * 100
+
+# 正数代表最大回撤得到改善
+improvements['MDD_Improvement'] = (
+
+    opt_summary.loc['V0', 'Max_Drawdown']
+
+    - opt_summary['Max_Drawdown']
+
+) * 100
+
+improvements['Sharpe_Change'] = (
+
+    opt_summary['Sharpe']
+
+    - opt_summary.loc['V0', 'Sharpe']
+
+)
+
+improvements['Calmar_Change'] = (
+
+    opt_summary['Calmar']
+
+    - opt_summary.loc['V0', 'Calmar']
+
+)
+
+improvements['Fee_Change'] = (
+
+    opt_summary['Total_Fee']
+
+    - opt_summary.loc['V0', 'Total_Fee']
+
+)
+
+print('\n========== 相对于V0的优化效果 ==========')
+
+print('收益与回撤变化的单位为百分点')
+
+display(
+    improvements.round(4)
+)
+
+
+# ============================================================
+# 15. 绘制净值对比
+# ============================================================
+
+plt.figure(figsize=(15, 7))
+
+for name in all_nav.columns:
+
+    plt.plot(
+
+        all_nav.index,
+
+        all_nav[name],
+
+        label=name,
+
+        linewidth=2 if name in version_names else 1.2,
+
+        linestyle='-' if name in version_names else '--'
+
+    )
+
+plt.axhline(1, alpha=0.4, linestyle=':')
+
+plt.title('V0-V4 Strategy NAV Comparison')
+
+plt.ylabel('Net Asset Value')
+
+plt.legend(ncol=3)
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 16. 绘制回撤对比
+# ============================================================
+
+def get_drawdown(series):
+
+    peak = series.cummax().clip(lower=1)
+
+    return series / peak - 1
+
+
+opt_drawdowns = all_nav.apply(
+    get_drawdown
+)
+
+plt.figure(figsize=(15, 6))
+
+for name in [
+    'Dividend',
+    'V0',
+    'V1',
+    'V2',
+    'V3',
+    'V4'
+]:
+
+    plt.plot(
+
+        opt_drawdowns.index,
+
+        opt_drawdowns[name] * 100,
+
+        label=name
+
+    )
+
+plt.title('Drawdown Comparison')
+
+plt.ylabel('Drawdown (%)')
+
+plt.legend(ncol=3)
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 17. 相对于中证红利的超额收益
+# ============================================================
+
+plt.figure(figsize=(15, 5))
+
+for name in version_names:
+
+    excess = (
+
+        all_nav[name]
+        / all_nav['Dividend']
+        - 1
+
+    )
+
+    plt.plot(
+
+        excess.index,
+
+        excess * 100,
+
+        label=name
+
+    )
+
+plt.axhline(
+    0,
+    linestyle='--',
+    alpha=0.6
+)
+
+plt.title('Relative Excess Return vs Dividend')
+
+plt.ylabel('Excess Return (%)')
+
+plt.legend()
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 18. 各策略实际红利仓位
+# ============================================================
+
+for name in version_names:
+
+    plt.figure(figsize=(15, 2.8))
+
+    plt.plot(
+
+        opt_results[name].index,
+
+        opt_results[name]['dividend_weight'],
+
+        label='Actual Weight'
+
+    )
+
+    plt.plot(
+
+        opt_targets.index,
+
+        opt_targets[name],
+
+        linestyle='--',
+
+        alpha=0.45,
+
+        label='Target Weight'
+
+    )
+
+    plt.ylim(-0.05, 1.05)
+
+    plt.title(name + ' Dividend Allocation')
+
+    plt.ylabel('Weight')
+
+    plt.legend(loc='upper right')
+
+    plt.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    plt.show()
+
+
+# ============================================================
+# 19. 分年度绩效
+# ============================================================
+
+opt_annual = (
+
+    (1 + all_returns)
+
+    .groupby(all_returns.index.year)
+
+    .prod()
+
+    - 1
+
+)
+
+print('\n========== 各年度策略收益率（%） ==========')
+
+display(
+    (opt_annual * 100).round(2)
+)
+
+annual_vs_dividend = (
+
+    (1 + opt_annual[version_names])
+
+    .div(
+
+        1 + opt_annual['Dividend'],
+
+        axis=0
+
+    )
+
+    - 1
+
+)
+
+print('\n========== 各年度相对红利超额（%） ==========')
+
+display(
+    (annual_vs_dividend * 100).round(2)
+)
+
+opt_annual[version_names].mul(100).plot(
+
+    kind='bar',
+
+    figsize=(15, 6)
+
+)
+
+plt.title('Annual Return - V0 to V4')
+
+plt.ylabel('Return (%)')
+
+plt.xticks(rotation=0)
+
+plt.grid(axis='y', alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 20. 牛熊市分组检验
+# ============================================================
+
+# 使用月度复合收益
+monthly_returns = (
+
+    (1 + all_returns)
+
+    .groupby(all_returns.index.to_period('M'))
+
+    .prod()
+
+    - 1
+
+)
+
+# 剔除首尾可能不完整的月份
+monthly_returns = monthly_returns.iloc[1:-1].copy()
+
+market_month = monthly_returns['CSI800']
+
+monthly_returns['Regime'] = pd.cut(
+
+    market_month,
+
+    bins=[-np.inf, -0.05, 0, 0.05, np.inf],
+
+    labels=[
+
+        'Strong Bear',
+
+        'Weak Bear',
+
+        'Weak Bull',
+
+        'Strong Bull'
+
+    ],
+
+    right=True
+
+)
+
+regime_records = []
+
+for regime in [
+
+    'Strong Bear',
+
+    'Weak Bear',
+
+    'Weak Bull',
+
+    'Strong Bull'
+
+]:
+
+    subset = monthly_returns.loc[
+
+        monthly_returns['Regime'] == regime
+
+    ]
+
+    if len(subset) == 0:
+
+        continue
+
+    for name in all_results.keys():
+
+        active = (
+
+            subset[name]
+
+            - subset['CSI800']
+
+        )
+
+        regime_records.append({
+
+            'Regime': regime,
+
+            'Strategy': name,
+
+            'N': len(subset),
+
+            'Mean_Return':
+                subset[name].mean(),
+
+            'Mean_Excess':
+                active.mean(),
+
+            'Excess_Win_Rate':
+                (active > 0).mean()
+
+        })
+
+regime_summary = pd.DataFrame(
+    regime_records
+)
+
+regime_summary = regime_summary.set_index(
+
+    ['Regime', 'Strategy']
+
+)
+
+print('\n========== 牛熊市条件平均月收益（%） ==========')
+
+regime_return_table = regime_summary[
+
+    'Mean_Return'
+
+].unstack('Strategy')
+
+display(
+    (regime_return_table * 100).round(2)
+)
+
+print('\n========== 牛熊市条件平均月超额（%） ==========')
+
+regime_excess_table = regime_summary[
+
+    'Mean_Excess'
+
+].unstack('Strategy')
+
+display(
+    (regime_excess_table * 100).round(2)
+)
+
+print('\n========== 各市场状态样本数量 ==========')
+
+display(
+
+    monthly_returns['Regime']
+
+    .value_counts()
+
+)
+
+
+# ============================================================
+# 21. 上涨捕获率和下跌捕获率
+# ============================================================
+
+def geometric_mean(r):
+
+    if len(r) == 0:
+
+        return np.nan
+
+    return (
+
+        (1 + r).prod() ** (1 / len(r))
+
+        - 1
+
+    )
+
+
+capture_records = []
+
+up_mask = (
+    monthly_returns['CSI800'] > 0
+)
+
+down_mask = (
+    monthly_returns['CSI800'] < 0
+)
+
+benchmark_up = geometric_mean(
+
+    monthly_returns.loc[up_mask, 'CSI800']
+
+)
+
+benchmark_down = geometric_mean(
+
+    monthly_returns.loc[down_mask, 'CSI800']
+
+)
+
+for name in all_results.keys():
+
+    strategy_up = geometric_mean(
+
+        monthly_returns.loc[up_mask, name]
+
+    )
+
+    strategy_down = geometric_mean(
+
+        monthly_returns.loc[down_mask, name]
+
+    )
+
+    capture_records.append({
+
+        'Strategy': name,
+
+        'Upside_Capture':
+
+            strategy_up / benchmark_up
+            if benchmark_up != 0 else np.nan,
+
+        'Downside_Capture':
+
+            strategy_down / benchmark_down
+            if benchmark_down != 0 else np.nan,
+
+        'Bull_Month_Return':
+
+            strategy_up,
+
+        'Bear_Month_Return':
+
+            strategy_down
+
+    })
+
+capture_summary = pd.DataFrame(
+
+    capture_records
+
+).set_index('Strategy')
+
+print('\n========== 牛熊市捕获率 ==========')
+
+display(
+    capture_summary.round(4)
+)
+
+
+# ============================================================
+# 22. V3反弹信号诊断
+# ============================================================
+
+# 使用前一日已知信号
+# 与实际交易日期对齐
+
+execution_rebound = (
+
+    features['rebound_signal']
+
+    .shift(1)
+
+    .reindex(bt.index)
+
+)
+
+rebound_days = (
+    execution_rebound == 1
+)
+
+v3_changed = (
+
+    opt_targets['V3']
+
+    != opt_targets['V0']
+
+)
+
+v3_diff = (
+
+    all_returns['V3']
+
+    - all_returns['V0']
+
+)
+
+print('\n========== V3快速反转诊断 ==========')
+
+print('反弹信号天数:', int(rebound_days.sum()))
+
+print(
+    '实际改变目标仓位天数:',
+    int(v3_changed.sum())
+)
+
+if rebound_days.any():
+
+    print(
+
+        '反弹信号期间V3相对V0日均收益差: {:.4%}'
+
+        .format(
+
+            v3_diff.loc[rebound_days].mean()
+
+        )
+
+    )
+
+plt.figure(figsize=(15, 5))
+
+plt.plot(
+
+    bt.index,
+
+    bt['market_close']
+    / bt['market_close'].iloc[0],
+
+    label='CSI800 Price'
+
+)
+
+plt.fill_between(
+
+    bt.index,
+
+    0,
+
+    1,
+
+    where=rebound_days.values,
+
+    transform=plt.gca().get_xaxis_transform(),
+
+    alpha=0.2,
+
+    step='post',
+
+    label='Rebound Signal'
+
+)
+
+plt.title('V3 Rebound Signal Diagnostic')
+
+plt.legend()
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 23. V4市场风险诊断
+# ============================================================
+
+execution_risk_score = (
+
+    features['risk_score']
+
+    .shift(1)
+
+    .reindex(bt.index)
+
+)
+
+execution_high_risk = (
+
+    features['high_risk']
+
+    .shift(1)
+
+    .reindex(bt.index)
+
+)
+
+high_risk_days = (
+    execution_high_risk == 1
+)
+
+v4_changed = (
+
+    opt_targets['V4']
+
+    != opt_targets['V0']
+
+)
+
+print('\n========== V4市场风险诊断 ==========')
+
+print(
+    '高风险交易日数:',
+    int(high_risk_days.sum())
+)
+
+print(
+
+    '高风险交易日比例: {:.2%}'
+
+    .format(high_risk_days.mean())
+
+)
+
+print(
+
+    '实际改变目标仓位天数:',
+
+    int(v4_changed.sum())
+
+)
+
+plt.figure(figsize=(15, 4))
+
+plt.plot(
+
+    execution_risk_score.index,
+
+    execution_risk_score,
+
+    label='Risk Score'
+
+)
+
+plt.axhline(
+
+    V4_RISK_THRESHOLD,
+
+    linestyle='--',
+
+    label='High Risk Threshold'
+
+)
+
+plt.ylim(-0.05, 1.05)
+
+plt.title('V4 Market Risk Score')
+
+plt.legend()
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 24. 绘制收益-回撤分布
+# ============================================================
+
+plt.figure(figsize=(10, 7))
+
+for name in opt_summary.index:
+
+    x = opt_summary.loc[
+        name, 'Max_Drawdown'
+    ] * 100
+
+    y = opt_summary.loc[
+        name, 'Annual_Return'
+    ] * 100
+
+    plt.scatter(x, y, s=80)
+
+    plt.annotate(
+
+        name,
+
+        (x, y),
+
+        xytext=(5, 5),
+
+        textcoords='offset points'
+
+    )
+
+plt.xlabel('Maximum Drawdown (%)')
+
+plt.ylabel('Annual Return (%)')
+
+plt.title('Risk-Return Comparison')
+
+plt.grid(alpha=0.25)
+
+plt.tight_layout()
+
+plt.show()
+
+
+# ============================================================
+# 25. 检查仓位及净值正确性
+# ============================================================
+
+for name, result in all_results.items():
+
+    assert result.index.equals(bt.index)
+
+    assert np.isfinite(result['NAV']).all()
+
+    assert (result['NAV'] > 0).all()
+
+    assert (result['cash'] >= -1e-5).all()
+
+    total_weight = (
+
+        result['market_weight']
+
+        + result['dividend_weight']
+
+        + result['cash'] / result['portfolio_value']
+
+    )
+
+    assert np.allclose(
+
+        total_weight,
+
+        1,
+
+        atol=1e-8
+
+    )
+
+    # 检查日收益是否与净值一致
+    rebuilt_nav = (
+
+        1 + result['return']
+
+    ).cumprod()
+
+    assert np.allclose(
+
+        rebuilt_nav,
+
+        result['NAV'],
+
+        atol=1e-8
+
+    )
+
+# V0必须与原始回测完全一致
+assert np.allclose(
+
+    opt_results['V0']['NAV'],
+
+    results['Momentum']['NAV']
+
+)
+
+print('\n全部正确性检查通过')
+
+
+# ============================================================
+# 26. 保存研究结果
+# ============================================================
+
+opt_summary.to_csv(
+    'V0_V4_summary.csv'
+)
+
+improvements.to_csv(
+    'V0_V4_improvements.csv'
+)
+
+all_nav.to_csv(
+    'V0_V4_nav.csv'
+)
+
+all_returns.to_csv(
+    'V0_V4_returns.csv'
+)
+
+opt_targets.to_csv(
+    'V0_V4_target_weights.csv'
+)
+
+opt_annual.to_csv(
+    'V0_V4_annual_returns.csv'
+)
+
+regime_summary.to_csv(
+    'V0_V4_market_regime.csv'
+)
+
+capture_summary.to_csv(
+    'V0_V4_capture_ratio.csv'
+)
+
+features.to_csv(
+    'V0_V4_factor_data.csv'
+)
+
+for name in version_names:
+
+    opt_results[name].to_csv(
+
+        '{}_daily_positions.csv'.format(name)
+
+    )
+
+print('\n' + '=' * 70)
+print('V0-V4全部回测完成')
+print('=' * 70)
